@@ -46,10 +46,10 @@ def test_probabilities(cache, ckpt):
     return classes, {l: np.array(v) for l, v in pool.items()}
 
 
-def simulate_verse(slots, classes, pool, rng, rate, ligatures=0.5):
-    """-> list of probability vectors (one per sign), true status per slot, number of extra signs."""
-    letters = [c for c in classes if len(c) == 1]
-    signs, truth, extras, j = [], [], 0, 0
+def recite(slots, letters, rng, rate, ligatures=0.5):
+    """A signer spells the expected letters with mistakes injected at `rate`.
+    -> signs (recognizer classes, in order), word index of each sign, true status per slot, number of extra signs."""
+    signs, words, truth, extras, j = [], [], [], 0, 0
     while j < len(slots):
         s = slots[j]
         if s.optional:  # nothing to sign
@@ -57,22 +57,59 @@ def simulate_verse(slots, classes, pool, rng, rate, ligatures=0.5):
             continue
         r = rng.random()
         if r < rate * 0.25:  # extra sign before this letter
-            signs.append(rng.choice(letters)); extras += 1
+            signs.append(rng.choice(letters)); words.append(s.word); extras += 1
         r = rng.random()
         if r < rate * 0.5:  # wrong letter
             wrong = rng.choice([l for l in letters if l not in s.accept])
-            signs.append(wrong); truth.append("wrong"); j += 1
+            signs.append(wrong); words.append(s.word); truth.append("wrong"); j += 1
         elif r < rate * 0.75:  # skipped letter
             truth.append("missing"); j += 1
         else:
             nxt = slots[j + 1] if j + 1 < len(slots) else None
             pair = signed_letter(s) + (signed_letter(nxt) if nxt and nxt.word == s.word and not nxt.optional else "")
             if pair in ("ال", "لا") and rng.random() < ligatures:  # one sign for two letters
-                signs.append(pair); truth += ["ok", "ok"]; j += 2
+                signs.append(pair); words.append(s.word); truth += ["ok", "ok"]; j += 2
             else:
-                signs.append(signed_letter(s)); truth.append("ok"); j += 1
+                signs.append(signed_letter(s)); words.append(s.word); truth.append("ok"); j += 1
+    return signs, words, truth, extras
+
+
+def simulate_verse(slots, classes, pool, rng, rate, ligatures=0.5):
+    """-> list of probability vectors (one per sign), true status per slot, number of extra signs."""
+    letters = [c for c in classes if len(c) == 1]
+    signs, _, truth, extras = recite(slots, letters, rng, rate, ligatures)
     probs = [pool[sign][rng.randrange(len(pool[sign]))] for sign in signs]
     return probs, truth, extras
+
+
+def score(corrector, truth, extras, counts):
+    """Compare the corrector's verdicts on one verse with the injected mistakes (adds to `counts`)."""
+    all_marks = corrector.marks()
+    marks = {m.slot: m.status for m in all_marks if m.slot >= 0}
+    for j, t in enumerate(truth):
+        got = marks.get(j, "pending")
+        flagged = got in ("wrong", "missing")
+        if t == "ok":
+            counts["correct letters"] += 1
+            counts["false alarms"] += flagged
+            counts["repeat asks"] += got == "unclear"
+        elif t in ("wrong", "missing"):
+            counts["mistakes"] += 1
+            counts["caught"] += flagged
+            counts["caught as unclear"] += got == "unclear"
+    counts["extra signs"] += extras
+    counts["extras reported"] += sum(m.status == "extra" for m in all_marks)
+
+
+def summary(counts, rate):
+    n_ok, n_bad = max(counts["correct letters"], 1), max(counts["mistakes"], 1)
+    return {"mistake rate": rate,
+            "false alarms / 100 correct letters": 100 * counts["false alarms"] / n_ok,
+            "repeat asks / 100 correct letters": 100 * counts["repeat asks"] / n_ok,
+            "mistakes caught": counts["caught"] / n_bad,
+            "caught or asked to repeat": (counts["caught"] + counts["caught as unclear"]) / n_bad,
+            "extras reported / extra signs": counts["extras reported"] / max(counts["extra signs"], 1),
+            "letters": counts["correct letters"] + counts["mistakes"]}
 
 
 def evaluate(quran, classes, pool, rate, seed, repeats, **options):
@@ -86,28 +123,8 @@ def evaluate(quran, classes, pool, rate, seed, repeats, **options):
                 c = Corrector(slots, **options)
                 for p in probs:
                     c.add_sign(p, classes)
-                marks = {m.slot: m.status for m in c.marks() if m.slot >= 0}
-                for j, t in enumerate(truth):
-                    got = marks.get(j, "pending")
-                    flagged = got in ("wrong", "missing")
-                    if t == "ok":
-                        counts["correct letters"] += 1
-                        counts["false alarms"] += flagged
-                        counts["repeat asks"] += got == "unclear"
-                    elif t in ("wrong", "missing"):
-                        counts["mistakes"] += 1
-                        counts["caught"] += flagged
-                        counts["caught as unclear"] += got == "unclear"
-                counts["extra signs"] += extras
-                counts["extras reported"] += sum(m.status == "extra" for m in c.marks())
-    n_ok, n_bad = counts["correct letters"], max(counts["mistakes"], 1)
-    return {"mistake rate": rate,
-            "false alarms / 100 correct letters": 100 * counts["false alarms"] / n_ok,
-            "repeat asks / 100 correct letters": 100 * counts["repeat asks"] / n_ok,
-            "mistakes caught": counts["caught"] / n_bad,
-            "caught or asked to repeat": (counts["caught"] + counts["caught as unclear"]) / n_bad,
-            "extras reported / extra signs": counts["extras reported"] / max(counts["extra signs"], 1),
-            "letters": n_ok + counts["mistakes"]}
+                score(c, truth, extras, counts)
+    return summary(counts, rate)
 
 
 def main():

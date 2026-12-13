@@ -4,8 +4,13 @@ letter; the app follows the verse and points out wrong, skipped and extra letter
     python -m arabic.live --surah 1              # Al-Fatihah from the first verse
     python -m arabic.live --surah 112 --verse 2  # Al-Ikhlas from verse 2
     python -m arabic.live --surah 1 --no-cnn     # landmark model only (CPU-only laptops)
+    python -m arabic.live --surah 1 --continuous # spell at normal speed, no holding (arabic.sequence)
+    python -m arabic.live --surah 112 --continuous --video me.mp4   # check a recording
+    python -m arabic.live --surah 112 --continuous --record me.mp4  # keep the webcam video for tests
+    python -m arabic.live --surah 112 --tilawah  # recite in tilawah: sign what is pronounced (arabic.tilawah)
 
-Hold each letter for --hold seconds. Words turn green when correct, red when a letter is wrong or
+Hold each letter for --hold seconds (or, with --continuous, just spell: letters appear about half a
+second after you make them). Words turn green when correct, red when a letter is wrong or
 missing, amber when the recognizer was unsure (repeat the letter). A verse is checked once you are
 two letters into the next one.
 
@@ -13,6 +18,7 @@ Keys:  BACKSPACE undo the last letter    R restart the verse    N / P next / pre
        H show the next expected letter (off by default: this is a revision aid)    Q or ESC quit
 """
 import argparse
+import sys
 import time
 from pathlib import Path
 
@@ -98,7 +104,7 @@ def wrap_rtl(words, widths, max_width, gap):
     return lines + ([line] if line else [])
 
 
-def render(frame, out, recognizer, session, progress, ar, ui_font, fps, hint, panel_w=320, bar_h=230):
+def render(frame, out, recognizer, session, progress, ar, ui_font, fps, hint, panel_w=320, bar_h=230, stream=None):
     h, w = frame.shape[:2]
     view = cv2.flip(frame, 1)
     if out is not None:
@@ -138,6 +144,9 @@ def render(frame, out, recognizer, session, progress, ar, ui_font, fps, hint, pa
         if nxt:
             latin(d, (x0, 420), "next letter:", 16, MUTED, ui_font)
             ar.draw(d, (x0 + 150, 432), nxt, 36, ACCENT, anchor="lm")
+    if stream is not None:  # continuous mode: the letters read so far, newest on the left
+        latin(d, (x0, 470), "continuous · letters read:", 14, MUTED, ui_font)
+        ar.draw(d, (w + panel_w - 24, 494), " ".join(stream[-12:]), 26, INK)
 
     # verse, word by word, right to left; the lines around the current word
     size, gap, right = 40, 22, w + panel_w - 30
@@ -192,20 +201,57 @@ def main():
     parser.add_argument("--hold", type=float, default=0.7, help="seconds a letter must be held")
     parser.add_argument("--threshold", type=float, default=0.5, help="minimum smoothed confidence to take a letter")
     parser.add_argument("--smoothing", type=float, default=0.6)
+    parser.add_argument("--continuous", action="store_true",
+                        help="spell at normal speed without holding letters (sequence model)")
+    parser.add_argument("--tilawah", action="store_true",
+                        help="continuous mode for a tilawah recitation (Indonesian Quran sign standard): signs as "
+                             "pronounced, the arm draws the vowels")
+    parser.add_argument("--lag", type=float, default=0.45, help="continuous mode: seconds before a letter is passed on")
+    parser.add_argument("--record", help="save the raw webcam video to this file (e.g. to test it again later)")
     parser.add_argument("--ckpt", default=str(CKPT_DIR))
     parser.add_argument("--quran", default=str(QURAN_DIR))
     parser.add_argument("--max-frames", type=int, default=0, help=argparse.SUPPRESS)
     parser.add_argument("--save-frame", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    args.continuous |= args.tilawah
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")  # Arabic letters in the summary, also when redirected
+    except (AttributeError, ValueError):
+        pass
 
     ar, ui_font = Arabic(find_font()), find_font(UI_FONT_FILES)
-    quran = Quran(args.quran)
-    session = Session(quran, args.surah, args.verse)
+    if args.tilawah:
+        from .tilawah_live import CHECKPOINT, TilawahQuran, TilawahSpeller
+        quran = TilawahQuran(args.quran)
+    else:
+        quran = Quran(args.quran)
+    if args.continuous:
+        from .sequence import CORRECTOR_OPTIONS
+        session = Session(quran, args.surah, args.verse, **CORRECTOR_OPTIONS)
+    else:
+        session = Session(quran, args.surah, args.verse)
     print("loading models...")
-    recognizer = SignRecognizer(args.ckpt, video=True, use_cnn=not args.no_cnn, num_hands=2)
+    # continuous mode only needs the landmarks: the CNN would cost frames per second for nothing
+    recognizer = SignRecognizer(args.ckpt, video=True, use_cnn=not (args.no_cnn or args.continuous), num_hands=2)
     classes = recognizer.classes
-    print(f"{quran.name(args.surah)} from verse {args.verse} | models on {recognizer.device}")
+    continuous, stream = None, None
+    if args.continuous:
+        from .sequence import ContinuousSpeller, load_model
+        name = CHECKPOINT if args.tilawah else "spelling_tcn.pt"
+        model, seq_classes = load_model(Path(args.ckpt) / name, recognizer.device)
+        assert seq_classes == classes, "the sequence model and the static model use different classes"
+        continuous, stream = (TilawahSpeller(model, classes, recognizer.device, lag=args.lag) if args.tilawah
+                              else ContinuousSpeller(model, recognizer.device, lag=args.lag)), []
+    print(f"{quran.name(args.surah)} from verse {args.verse} | models on {recognizer.device}"
+          + (" | continuous spelling" if continuous else ""))
     cap = cv2.VideoCapture(args.video) if args.video else open_camera(args.camera, args.width, args.height)
+    video_fps = (cap.get(cv2.CAP_PROP_FPS) or 30.0) if args.video else 30.0
+    recorder = None
+
+    def take(signs):
+        for p in signs:
+            session.add_sign(p, classes)
+            stream.append(classes[int(np.argmax(p))])
 
     speller = Speller(args.hold, args.threshold, auto_space=0)
     smoothed, held, hint = None, [], False
@@ -218,9 +264,17 @@ def main():
             if args.video:  # keep the window a sensible size for 1080p files
                 scale = args.height / frame.shape[0]
                 frame = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-            now = time.perf_counter() if not args.video else frames / 30.0
+            if args.record:
+                if recorder is None:
+                    recorder = cv2.VideoWriter(args.record, cv2.VideoWriter_fourcc(*"mp4v"), 30.0,
+                                               (frame.shape[1], frame.shape[0]))
+                recorder.write(frame)
+            now = time.perf_counter() if not args.video else frames / video_fps
             out = recognizer(frame, timestamp_ms=now * 1000, mode="all")
-            if out is None:
+            if continuous is not None:
+                take(continuous.update(now, *((out["image_lm"], out["world_lm"], out["probs"]) if out else (None, None))))
+                progress = 0.0
+            elif out is None:
                 smoothed, held = None, []
                 progress = speller.update(None, 0.0, now)
             else:
@@ -239,7 +293,7 @@ def main():
             fps = 0.9 * fps + 0.1 / max(time.perf_counter() - last, 1e-6)
             last = time.perf_counter()
             frames += 1
-            canvas = render(frame, out, recognizer, session, progress, ar, ui_font, fps, hint)
+            canvas = render(frame, out, recognizer, session, progress, ar, ui_font, fps, hint, stream=stream)
             if args.save_frame and (frames == args.max_frames or not args.max_frames):
                 cv2.imwrite(args.save_frame, canvas)
             if args.max_frames and frames >= args.max_frames:
@@ -260,10 +314,22 @@ def main():
                 hint = not hint
     finally:
         cap.release()
+        if recorder is not None:
+            recorder.release()
+            print(f"video saved to {args.record}")
         cv2.destroyAllWindows()
-    for key, letters in session.results.items():
+    results = dict(session.results)
+    if continuous is not None:
+        take(continuous.flush())  # letters still waiting at the end of the stream
+        print("letters read:", " ".join(stream))
+        if not session.finished and session.corrector.tokens:  # the verse in progress, as far as it went
+            results[session.key + " (unfinished)"] = session._letters(session.corrector.marks())
+    for key, letters in results.items():
         bad = [l for l in letters if l.status in ("wrong", "missing")]
-        print(f"{key}: {len(letters) - len(bad)}/{len(letters)} letters correct" + (f", mistakes: {[(l.letter, l.signed) for l in bad]}" if bad else ""))
+        unsure = [l for l in letters if l.status == "unclear"]
+        print(f"{key}: {len(letters) - len(bad) - len(unsure)}/{len(letters)} letters correct"
+              + (f", mistakes: {[(l.letter, l.signed or 'skipped') for l in bad]}" if bad else "")
+              + (f", to repeat: {[(l.letter, l.signed) for l in unsure]}" if unsure else ""))
 
 
 if __name__ == "__main__":

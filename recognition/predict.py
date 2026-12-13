@@ -123,7 +123,7 @@ class SignRecognizer:
             return None
         frame, image_lm, world_lm = found
         probs, crop = self.classify(frame, image_lm, world_lm, mode)
-        return {"probs": probs, "image_lm": image_lm, "frame": frame, "crop": crop}
+        return {"probs": probs, "image_lm": image_lm, "world_lm": world_lm, "frame": frame, "crop": crop}
 
     def top(self, probs, k=3):
         order = np.argsort(probs)[::-1][:k]

@@ -16,7 +16,10 @@ l'écrit sous forme de texte. Le système reconnaît les **36 configurations sta
 
 **Nouveau : mode révision du Coran.** Avec l'alphabet arabe des signes, une personne sourde épelle
 une sourate lettre par lettre ; l'application suit le verset et signale les lettres fausses,
-oubliées ou en trop ([détails](#-mode-révision-du-coran-alphabet-arabe)).
+oubliées ou en trop ([détails](#-mode-révision-du-coran-alphabet-arabe)). Un mode continu permet aussi
+d'épeler [sans s'arrêter sur chaque lettre](#-mode-continu--épeler-sans-sarrêter).
+
+**Présentation du projet :** [en français](SignWaveAI_Presentation_FR.md) · [in English](SignWaveAI_Presentation.md)
 
 ---
 
@@ -60,9 +63,10 @@ la main Massey n°5) n'ont jamais été vues à l'entraînement.
 
 ![Matrice de confusion](checkpoints/recognition/confusion_matrix_ensemble.png)
 
-**Erreurs restantes.** Ce sont surtout des signes identiques sur une image fixe : 0/O, 2/V, 1/Z
-et 6/7. Le mode *lettres* / *chiffres* de la démo élimine ces confusions. J et Z demandent un
-mouvement.
+**Erreurs restantes.** La moitié (382 sur 742) concerne une seule lettre, le Q, presque toujours chez
+Surrey 5 ; chez le signeur « office », le Q est bien lu dans 98 % des cas. S'y ajoutent des signes
+identiques sur une image fixe (0/O, 2/V, 1/Z), que séparent les modes *lettres* et *chiffres* de la
+démo. J et Z demandent un mouvement.
 
 **Remarque.** 83 % du test provient d'un même signeur (Surrey 5). Les chiffres les plus
 réalistes sont donc ceux du signeur « office » (88,8 %) et de la main Massey (89,3 %).
@@ -116,6 +120,7 @@ Beaucoup de personnes sourdes apprennent le Coran en l'épelant avec l'alphabet 
 devant la webcam, et l'application compare chaque lettre au texte attendu.
 
 ```bash
+python -m arabic.quran --download              # texte du Coran, une seule fois
 python -m arabic.live --surah 1                # Al-Fatiha depuis le premier verset
 python -m arabic.live --surah 112 --verse 2    # Al-Ikhlas depuis le verset 2
 SignWaveQuran.bat --surah 114                  # Windows
@@ -179,7 +184,7 @@ test (`python -m arabic.simulate`) :
 |---|---|---|---|---|
 | 0 % | 0,39 | 1,0 | – | – |
 | 5 % | 0,45 | 1,0 | 90 % | 93 % |
-| 10 % | 0,36 | 0,9 | 87 % | 92 % |
+| 10 % | 0,36 | 0,9 | 87 % | 91 % |
 
 Presque toutes les fausses alertes viennent d'images que le modèle se trompe avec assurance
 (ق lu ن, ذ/ز) ; elles diminueront avec plus de signeurs à l'entraînement, pas avec des seuils.
@@ -216,6 +221,48 @@ python -m arabic.simulate                          # évaluation du correcteur
 - Les harakat ne sont pas encore vérifiés.
 - Un visualiseur statique lettre par lettre complétera l'outil pour vérifier un passage.
 - Le modèle est l'alphabet arabe unifié ; une variante de و (ArSL2018/ASLAD) est aussi acceptée.
+
+---
+
+## 🎞 Mode continu : épeler sans s'arrêter
+
+Dans le mode précédent, chaque lettre doit être tenue immobile. Le mode continu lit une épellation
+fluide : une lettre apparaît environ une demi-seconde après avoir été faite.
+
+```bash
+python -m arabic.live --surah 112 --continuous              # épellation fluide, premier modèle
+python -m arabic.live --surah 112 --tilawah                 # récitation tilawah, modèle réentraîné
+python -m arabic.live --surah 112 --tilawah --video moi.mp4 # vérifier une vidéo
+```
+
+En **tilawah** (norme indonésienne du Coran en langue des signes), on signe ce qui se prononce et le
+bras dessine les voyelles.
+
+- **Des mouvements générés.** Nous n'avons trouvé aucune vidéo d'alphabet arabe épelé à vitesse normale.
+  `arabic/synth.py` fabrique donc les séquences : de vraies mains issues des photos, et un mouvement
+  généré entre elles, avec les défauts du détecteur.
+- **Le modèle.** Le MLP sur les points, figé, donne les probabilités des lettres à chaque image ; des
+  convolutions 1D entraînées avec la perte CTC trouvent où chaque lettre commence et finit. Le
+  correcteur est le même, avec un seuil plus strict.
+
+**Test sur de vrais signeurs** : 48 vidéos de 2 signeurs (quranisyarat.org), jamais utilisées à
+l'entraînement.
+
+| Modèle | Taux d'erreur par lettre |
+|---|---|
+| Lettre par lettre, maintien très court | 23,5 % |
+| Premier modèle continu (`--continuous`) | 35,7 % |
+| **Modèle réentraîné + règle du pouce (`--tilawah`)** | **17,0 %** |
+
+Le test est petit (deux personnes, deux sourates courtes), et le rythme du générateur a été réglé pour
+couvrir celui de ces signeurs. Méthode, résultats complets et limites :
+[partie 3 de la présentation](SignWaveAI_Presentation_FR.md#partie-3-pour-aller-plus-loin--épeler-sans-sarrêter).
+
+```bash
+python -m arabic.train_sequence                     # premier modèle continu (~30 min, RTX 4070 Laptop)
+python -m arabic.train_sequence --style tilawah     # modèle tilawah
+python -m arabic.continuous_eval                    # évaluation sur des séquences générées
+```
 
 ---
 
@@ -288,12 +335,20 @@ computer-vision/
 │   ├── corrector.py             #   alignement et verdicts (juste / fausse / oubliée / en trop)
 │   ├── session.py               #   suivi verset par verset, replacement, annulation
 │   ├── live.py                  #   application webcam
-│   └── simulate.py              #   évaluation du correcteur sur des récitations simulées
+│   ├── simulate.py              #   évaluation du correcteur sur des récitations simulées
+│   ├── synth.py                 #   mouvements générés à partir de vraies mains (« virtualisation »)
+│   ├── sequence.py              #   modèle continu (CTC) et lecture en direct
+│   ├── train_sequence.py        #   entraînement du modèle continu
+│   ├── continuous_eval.py       #   évaluation du mode continu
+│   ├── tilawah.py               #   texte uthmani -> signes prononcés (norme indonésienne)
+│   └── tilawah_live.py          #   lecture d'une récitation tilawah
 ├── grammar/                     # gloses ASL -> anglais (Transformer)
 ├── checkpoints/recognition/     # modèles entraînés + métriques (ASL)
-├── checkpoints/arabic/          # modèles entraînés + métriques (lettres arabes, correcteur)
+├── checkpoints/arabic/          # modèles entraînés + métriques (lettres arabes, correcteur, mode continu)
 ├── models/hand_landmarker.task  # modèle MediaPipe
 ├── docs/                        # notes du projet (Word)
+├── SignWaveAI_Presentation_FR.md  # présentation du projet (version anglaise : SignWaveAI_Presentation.md)
+├── presentation_figures/        # images de la présentation
 ├── SignWaveAI.bat               # lanceur Windows de la démo ASL
 ├── SignWaveQuran.bat            # lanceur Windows du mode Coran
 ├── requirements.txt
